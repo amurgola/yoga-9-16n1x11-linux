@@ -1,0 +1,221 @@
+From: Andrew Murgola <andy@murgo.la>
+Date: Wed, 2 Dec 2026 13:00:00 -0500
+Subject: [PATCH] nvkms: take the eDP OLED luminance range from module
+ parameters
+
+The target-luminance backlight maps 0..100 % onto a fixed 20..400 nits,
+the SDR range of the Dell XPS 16's LG panel. The Samsung ATNA60HR06 of
+the Lenovo Yoga 9 2-in-1 16N1X11 declares 500 nits full-screen SDR in
+its DisplayID, so its top fifth was out of reach.
+
+Take the range from nvidia-modeset parameters that can be changed at run
+time: edp_luminance_max_nits (default 500, capped at 600) and
+edp_luminance_min_millinits (default 0; the panel keeps its own minimum).
+With edp_off_at_zero, brightness 0 also clears the eDP backlight enable
+bit on panels that declare BACKLIGHT_AUX_ENABLE_CAPABLE (the ATNA60HR06
+does not). The first-use log line now carries DPCD 0x701, 0x702, 0x720.
+---
+diff -urN a/kernel-open/nvidia-modeset/nvidia-modeset-linux.c b/kernel-open/nvidia-modeset/nvidia-modeset-linux.c
+--- a/kernel-open/nvidia-modeset/nvidia-modeset-linux.c	2026-12-02 13:47:24.133332033 -0500
++++ b/kernel-open/nvidia-modeset/nvidia-modeset-linux.c	2026-12-02 13:47:24.137544726 -0500
+@@ -101,6 +101,16 @@
+ static enum NvKmsDebugForceColorSpace debug_force_color_space = NVKMS_DEBUG_FORCE_COLOR_SPACE_NONE;
+ module_param_named(debug_force_color_space, debug_force_color_space, uint, 0444);
+ 
++/* Brightness range of an internal eDP 1.5 OLED panel set as a target luminance. */
++static unsigned int edp_luminance_max_nits = 500;
++module_param_named(edp_luminance_max_nits, edp_luminance_max_nits, uint, 0644);
++
++static unsigned int edp_luminance_min_millinits = 0;
++module_param_named(edp_luminance_min_millinits, edp_luminance_min_millinits, uint, 0644);
++
++static bool edp_off_at_zero = true;
++module_param_named(edp_off_at_zero, edp_off_at_zero, bool, 0644);
++
+ static bool enable_overlay_layers = true;
+ module_param_named(enable_overlay_layers, enable_overlay_layers, bool, 0444);
+ 
+@@ -233,6 +243,21 @@
+     return enhanced_pcon_support;
+ }
+ 
++NvU32 nvkms_edp_luminance_max_nits(void)
++{
++    return edp_luminance_max_nits;
++}
++
++NvBool nvkms_edp_off_at_zero(void)
++{
++    return edp_off_at_zero;
++}
++
++NvU32 nvkms_edp_luminance_min_millinits(void)
++{
++    return edp_luminance_min_millinits;
++}
++
+ NvBool nvkms_output_rounding_fix(void)
+ {
+     return output_rounding_fix;
+diff -urN a/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h b/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h
+--- a/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h	2026-12-02 13:47:24.158058449 -0500
++++ b/kernel-open/nvidia-modeset/nvidia-modeset-os-interface.h	2026-12-02 13:47:24.163544658 -0500
+@@ -121,6 +121,9 @@
+ NvBool nvkms_conceal_vrr_caps(void);
+ NvBool nvkms_enhanced_pcon_support(void);
+ NvBool nvkms_output_rounding_fix(void);
++NvU32 nvkms_edp_luminance_max_nits(void);
++NvU32 nvkms_edp_luminance_min_millinits(void);
++NvBool nvkms_edp_off_at_zero(void);
+ NvBool nvkms_disable_hdmi_frl(void);
+ NvBool nvkms_disable_vrr_memclk_switch(void);
+ NvBool nvkms_hdmi_deepcolor(void);
+diff -urN a/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h b/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h
+--- a/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h	2026-12-02 13:47:24.185963304 -0500
++++ b/src/nvidia-modeset/os-interface/include/nvidia-modeset-os-interface.h	2026-12-02 13:47:24.194291826 -0500
+@@ -121,6 +121,9 @@
+ NvBool nvkms_conceal_vrr_caps(void);
+ NvBool nvkms_enhanced_pcon_support(void);
+ NvBool nvkms_output_rounding_fix(void);
++NvU32 nvkms_edp_luminance_max_nits(void);
++NvU32 nvkms_edp_luminance_min_millinits(void);
++NvBool nvkms_edp_off_at_zero(void);
+ NvBool nvkms_disable_hdmi_frl(void);
+ NvBool nvkms_disable_vrr_memclk_switch(void);
+ NvBool nvkms_hdmi_deepcolor(void);
+diff -urN a/src/nvidia-modeset/src/nvkms.c b/src/nvidia-modeset/src/nvkms.c
+--- a/src/nvidia-modeset/src/nvkms.c	2026-12-02 13:47:24.105084267 -0500
++++ b/src/nvidia-modeset/src/nvkms.c	2026-12-02 13:47:24.112544792 -0500
+@@ -7006,6 +7006,9 @@
+ #define NV_EDP_BACKLIGHT_BRIGHTNESS_AUX_SET_CAP (1 << 1)
+ #define NV_EDP_GENERAL_CAP_2                    0x703
+ #define NV_EDP_PANEL_LUMINANCE_CONTROL_CAPABLE  (1 << 4)
++#define NV_EDP_BACKLIGHT_AUX_ENABLE_CAP          (1 << 2)
++#define NV_EDP_DISPLAY_CONTROL_REGISTER         0x720
++#define NV_EDP_BACKLIGHT_ENABLE                 (1 << 0)
+ #define NV_EDP_BACKLIGHT_MODE_SET_REGISTER      0x721
+ #define NV_EDP_BACKLIGHT_CONTROL_MODE_PWM       (0 << 0)
+ #define NV_EDP_BACKLIGHT_CONTROL_MODE_DPCD      (2 << 0)
+@@ -7013,13 +7016,26 @@
+ #define NV_EDP_PANEL_TARGET_LUMINANCE_VALUE     0x734
+ 
+ /*
+- * Luminance range for panels set in nits: the SDR range of common OLED panels
+- * (the Dell XPS 16 DX16263's LG panel declares 20 to 400 nits).
++ * Luminance range for panels set in nits. The Dell XPS 16 DX16263's LG panel
++ * declares 20 to 400 nits; the Lenovo Yoga 9 2-in-1 16N1X11's Samsung
++ * ATNA60HR06 declares 500 nits full-screen SDR. The range comes from the
++ * nvidia-modeset parameters edp_luminance_max_nits and
++ * edp_luminance_min_millinits, which can be changed at run time.
+  */
+-#define NV_EDP_LUMINANCE_MIN_NITS               20
+-#define NV_EDP_LUMINANCE_MAX_NITS               400
+-#define NV_EDP_LUMINANCE_RANGE_NITS \
+-    (NV_EDP_LUMINANCE_MAX_NITS - NV_EDP_LUMINANCE_MIN_NITS)
++#define NV_EDP_LUMINANCE_CEILING_NITS           600
++
++static void GetLuminanceRange(NvU32 *pMin, NvU32 *pMax)
++{
++    NvU32 max = nvkms_edp_luminance_max_nits();
++    NvU32 min = nvkms_edp_luminance_min_millinits();
++
++    max = NV_MIN(max, NV_EDP_LUMINANCE_CEILING_NITS);
++    max = NV_MAX(max, 50) * 1000;
++    min = NV_MIN(min, max - 10000);
++
++    *pMin = min;
++    *pMax = max;
++}
+ 
+ /*
+  * RM leaves the brightness to the GPU firmware, which sets an internal eDP
+@@ -7072,10 +7088,12 @@
+ {
+     const NvU8 mode = (cap2 & NV_EDP_BACKLIGHT_BRIGHTNESS_AUX_SET_CAP) ?
+         NV_EDP_BACKLIGHT_CONTROL_MODE_DPCD : NV_EDP_BACKLIGHT_CONTROL_MODE_PWM;
+-    const NvU32 millinits = 1000 * (NV_EDP_LUMINANCE_MIN_NITS +
+-        brightness * NV_EDP_LUMINANCE_RANGE_NITS / 100);
++    NvU32 min, max, millinits;
+     NvU32 i;
+ 
++    GetLuminanceRange(&min, &max);
++    millinits = min + brightness * ((max - min) / 100);
++
+     if (!nvWriteDPCDReg(pConnectorEvo, NV_EDP_BACKLIGHT_MODE_SET_REGISTER,
+                         mode | NV_EDP_PANEL_LUMINANCE_CONTROL_ENABLE)) {
+         return FALSE;
+@@ -7089,6 +7107,25 @@
+         }
+     }
+ 
++    /*
++     * The panel does not go below its own minimum luminance. With
++     * edp_off_at_zero, brightness 0 switches the panel's light off through
++     * the backlight enable bit, and any other brightness switches it on.
++     */
++    if (nvkms_edp_off_at_zero()) {
++        NvU8 cap1 = 0, ctl = 0;
++
++        if (nvReadDPCDReg(pConnectorEvo, NV_EDP_GENERAL_CAP_1, &cap1) &&
++            (cap1 & NV_EDP_BACKLIGHT_AUX_ENABLE_CAP) &&
++            nvReadDPCDReg(pConnectorEvo, NV_EDP_DISPLAY_CONTROL_REGISTER, &ctl)) {
++            NvU8 want = brightness == 0 ?
++                (ctl & ~NV_EDP_BACKLIGHT_ENABLE) : (ctl | NV_EDP_BACKLIGHT_ENABLE);
++            if (want != ctl) {
++                nvWriteDPCDReg(pConnectorEvo, NV_EDP_DISPLAY_CONTROL_REGISTER, want);
++            }
++        }
++    }
++
+     return TRUE;
+ }
+ 
+@@ -7097,7 +7134,7 @@
+                                      NvU32 *pBrightness)
+ {
+     NvU8 mode = 0, b[3] = { 0 };
+-    NvU32 i, nits;
++    NvU32 i, millinits, min, max;
+ 
+     if (!nvReadDPCDReg(pConnectorEvo, NV_EDP_BACKLIGHT_MODE_SET_REGISTER, &mode) ||
+         !(mode & NV_EDP_PANEL_LUMINANCE_CONTROL_ENABLE)) {
+@@ -7111,15 +7148,22 @@
+         }
+     }
+ 
+-    nits = (b[0] | (b[1] << 8) | (b[2] << 16)) / 1000;
+-    nits = NV_MAX(nits, NV_EDP_LUMINANCE_MIN_NITS);
+-    nits = NV_MIN(nits, NV_EDP_LUMINANCE_MAX_NITS);
+-    *pBrightness = ((nits - NV_EDP_LUMINANCE_MIN_NITS) * 100 +
+-                    NV_EDP_LUMINANCE_RANGE_NITS / 2) /
+-                   NV_EDP_LUMINANCE_RANGE_NITS;
++    GetLuminanceRange(&min, &max);
++    millinits = b[0] | (b[1] << 8) | (b[2] << 16);
++    millinits = NV_MAX(millinits, min);
++    millinits = NV_MIN(millinits, max);
++    *pBrightness = ((millinits - min) + (max - min) / 200) /
++                   ((max - min) / 100);
+     return TRUE;
+ }
+ 
++static NvU8 LogReadDPCD(NVConnectorEvoPtr pConnectorEvo, NvU32 addr)
++{
++    NvU8 v = 0;
++    nvReadDPCDReg(pConnectorEvo, addr, &v);
++    return v;
++}
++
+ static NvBool SetLuminanceBacklight(NVDispEvoRec *pDispEvo,
+                                     NvU32 display_id,
+                                     NvU32 brightness)
+@@ -7146,7 +7190,9 @@
+ 
+     if (!logged) {
+         nvEvoLogDisp(pDispEvo, EVO_LOG_INFO,
+-                     "Setting the eDP panel's brightness as a target luminance: %u%% %s",
++                     "Setting the eDP panel's brightness as a target luminance (caps 701=%02x 702=%02x 720=%02x): %u%% %s",
++                     LogReadDPCD(pConnectorEvo, NV_EDP_GENERAL_CAP_1), cap2,
++                     LogReadDPCD(pConnectorEvo, NV_EDP_DISPLAY_CONTROL_REGISTER),
+                      brightness,
+                      !ok ? "failed" :
+                      ReadLuminanceBacklight(pConnectorEvo, &readBack) &&

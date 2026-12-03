@@ -1,0 +1,13 @@
+#!/bin/sh
+# Lenovo 83N7: start the NPU after the camera loader has finished.
+# The camera loader (n1x_ccu_boot) and the NPU driver (n1x_npu_bootstrap) both need the
+# secure processor device NVDA8600. The camera loader only needs it once, to hand over the
+# camera firmware, so it goes first (modules-load.d), is unbound here, and the NPU driver
+# takes the device. The camera firmware keeps running.
+set -eu
+grep -qw n1x_npu_dma /proc/cmdline || { echo "n1x_npu_dma not on the kernel command line; NPU not started"; exit 0; }
+drv=/sys/bus/platform/drivers/n1x-ccu-boot
+if [ -e "$drv/NVDA8600:00" ]; then
+	echo NVDA8600:00 > "$drv/unbind"
+fi
+exec modprobe n1x_npu_bootstrap

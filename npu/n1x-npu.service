@@ -1,0 +1,12 @@
+[Unit]
+Description=Start the N1X NPU after the camera loader (Lenovo 83N7)
+After=systemd-modules-load.service
+ConditionKernelCommandLine=n1x_npu_dma
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/lib/n1x/n1x-npu-start
+
+[Install]
+WantedBy=multi-user.target

@@ -37,6 +37,7 @@
 #include <linux/dma-mapping.h>
 #include <linux/firmware.h>
 #include <linux/io.h>
+#include <linux/iommu.h>
 #include <linux/iopoll.h>
 #include <linux/ktime.h>
 #include <linux/module.h>
@@ -119,7 +120,8 @@ struct ccu_boot {
 	void __iomem *rot;
 	u32 stride;
 	void *fw_buf;
-	phys_addr_t fw_phys;
+	phys_addr_t fw_phys;	/* address handed to ROT0: physical, or the IOVA when fw_dma is set */
+	bool fw_dma;		/* buffer comes from the DMA API (translated IOMMU domain) */
 	size_t fw_len;
 	u8 *payload;		/* signed image without the type tag (fw_len - 4 bytes) */
 };
@@ -383,6 +385,30 @@ static int ccu_pick_firmware(struct ccu_boot *cb, const struct firmware *fw)
 #define FW_CANDIDATES	64
 #define FW_TRIES	8
 
+/*
+ * With the boot option n1x_npu_dma the kernel puts ROT0 behind a translated IOMMU
+ * domain (the NPU driver needs that). A raw physical address would then fault at the
+ * SMMU, so in that case the buffer comes from the DMA API and ROT0 gets its IOVA; the
+ * "low DRAM only" limit does not apply because the IOVA is what ROT0 sees.
+ */
+static bool ccu_dev_translated(struct device *dev)
+{
+	struct iommu_domain *domain = iommu_get_domain_for_dev(dev);
+
+	return domain && domain->type != IOMMU_DOMAIN_IDENTITY;
+}
+
+static void ccu_free_fw(struct ccu_boot *cb)
+{
+	if (!cb->fw_buf)
+		return;
+	if (cb->fw_dma)
+		dma_free_coherent(cb->dev, PAGE_ALIGN(cb->fw_len), cb->fw_buf, cb->fw_phys);
+	else
+		free_pages((unsigned long)cb->fw_buf, get_order(cb->fw_len));
+	cb->fw_buf = NULL;
+}
+
 static void *ccu_alloc_low(unsigned int order)
 {
 	unsigned long cand[FW_CANDIDATES];
@@ -449,21 +475,37 @@ static int surface_ccu_boot_probe(struct platform_device *pdev)
 		void *rejected[FW_TRIES];
 		int t, nrej = 0;
 
-		for (t = 0; t < FW_TRIES; t++) {
-			cb->fw_buf = ccu_alloc_low(order);
+		cb->fw_dma = ccu_dev_translated(dev);
+		if (cb->fw_dma) {
+			ret = dma_set_mask_and_coherent(dev, DMA_BIT_MASK(32));
+			if (ret) {
+				dev_err(dev, "no 32-bit DMA: %d\n", ret);
+				goto out_free;
+			}
+		}
+		for (t = 0; t < (cb->fw_dma ? 1 : FW_TRIES); t++) {
+			if (cb->fw_dma) {
+				dma_addr_t dma;
+
+				cb->fw_buf = dma_alloc_coherent(dev, PAGE_ALIGN(cb->fw_len), &dma,
+								GFP_KERNEL);
+				cb->fw_phys = dma;
+			} else {
+				cb->fw_buf = ccu_alloc_low(order);
+				if (cb->fw_buf)
+					cb->fw_phys = virt_to_phys(cb->fw_buf);
+			}
 			if (!cb->fw_buf) {
 				ret = -ENOMEM;
 				break;
 			}
-			cb->fw_phys = virt_to_phys(cb->fw_buf);
 			memcpy(cb->fw_buf, cb->payload, cb->fw_len - 4);
-			dev_info(dev, "fw: %s image %zu bytes at phys 0x%llx%s (try %d)\n", FW_SOC,
-				 cb->fw_len, (u64)cb->fw_phys,
+			dev_info(dev, "fw: %s image %zu bytes at %s 0x%llx%s (try %d)\n", FW_SOC,
+				 cb->fw_len, cb->fw_dma ? "iova" : "phys", (u64)cb->fw_phys,
 				 upper_32_bits(cb->fw_phys) ? " ABOVE 4 GiB" : "", t);
 			if (upper_32_bits(cb->fw_phys)) {	/* ROT0 only takes 32-bit addresses */
 				ret = -ERANGE;
-				free_pages((unsigned long)cb->fw_buf, order);
-				cb->fw_buf = NULL;
+				ccu_free_fw(cb);
 				break;
 			}
 			ret = ccu_power(cb, true);
@@ -477,10 +519,14 @@ static int surface_ccu_boot_probe(struct platform_device *pdev)
 			ret = rot_load_fw(cb);
 			if (!ret)
 				break;
+			ccu_power(cb, false);
+			if (cb->fw_dma) {
+				ccu_free_fw(cb);
+				break;
+			}
 			/* keep the refused buffer so the next pick lands elsewhere */
 			rejected[nrej++] = cb->fw_buf;
 			cb->fw_buf = NULL;
-			ccu_power(cb, false);
 		}
 		while (nrej--)
 			free_pages((unsigned long)rejected[nrej], order);
@@ -502,8 +548,7 @@ static int surface_ccu_boot_probe(struct platform_device *pdev)
 out_poweroff:
 	ccu_power(cb, false);
 out_free:
-	if (cb->fw_buf)
-		free_pages((unsigned long)cb->fw_buf, get_order(cb->fw_len));
+	ccu_free_fw(cb);
 	kfree(cb->payload);
 out_unmap:
 	if (cb->rot)

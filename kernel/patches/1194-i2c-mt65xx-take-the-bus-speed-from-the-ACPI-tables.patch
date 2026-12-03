@@ -1,0 +1,58 @@
+From: Andrew Murgola <andy@murgo.la>
+Date: Wed, 2 Dec 2026 13:30:00 -0500
+Subject: [PATCH] i2c: mt65xx: take the bus speed from the ACPI tables
+
+ACPI firmware has no "clock-frequency" property, so every bus of the
+NVIDIA N1x (NVDA0200) ran at 100 kHz, although the I2cSerialBus
+resources of the devices declare 400 kHz (1 MHz for the touchscreen).
+
+On the Lenovo Yoga 9 2-in-1 16N1X11 the touchpad (WACF2205, 45-byte
+reports every 7 ms) shares I2C3 with the sensor hub (IDEA5003), whose
+258-byte input reports took 25 ms at 100 kHz. Each one held the bus,
+delayed a touchpad report and made the pointer jump four steps: 8 to 16
+gaps of 30 ms in 10 s of motion. At 400 kHz the worst interval is 15 ms
+and no report is lost.
+
+Use i2c_acpi_find_bus_speed(), as the other ACPI I2C controller drivers
+do. The module parameter acpi_speed_hz overrides it.
+---
+diff -urN a/drivers/i2c/busses/i2c-mt65xx.c b/drivers/i2c/busses/i2c-mt65xx.c
+--- a/drivers/i2c/busses/i2c-mt65xx.c	2026-12-02 13:47:43.642485264 -0500
++++ b/drivers/i2c/busses/i2c-mt65xx.c	2026-12-02 13:47:43.652089647 -0500
+@@ -1401,14 +1401,34 @@
+ 	.functionality = mtk_i2c_functionality,
+ };
+ 
++/* Overrides the bus speed taken from the ACPI tables; 0 uses the tables. */
++static unsigned int acpi_speed_hz;
++module_param(acpi_speed_hz, uint, 0444);
++MODULE_PARM_DESC(acpi_speed_hz, "Bus speed in Hz on ACPI systems (0: from the firmware tables)");
++
+ static int mtk_i2c_parse_fw(struct mtk_i2c *i2c)
+ {
+ 	int ret;
+ 
+ 	ret = device_property_read_u32(i2c->dev, "clock-frequency",
+ 				       &i2c->speed_hz);
+-	if (ret < 0)
+-		i2c->speed_hz = I2C_MAX_STANDARD_MODE_FREQ;
++	if (ret < 0) {
++		/*
++		 * ACPI firmware gives no "clock-frequency"; the speed is in
++		 * the I2cSerialBus resources of the devices on the bus. Use
++		 * the slowest of them, as the other ACPI I2C controller
++		 * drivers do, instead of running everything at 100 kHz.
++		 */
++		i2c->speed_hz = 0;
++		if (has_acpi_companion(i2c->dev))
++			i2c->speed_hz = i2c_acpi_find_bus_speed(i2c->dev);
++		if (acpi_speed_hz)
++			i2c->speed_hz = acpi_speed_hz;
++		if (!i2c->speed_hz)
++			i2c->speed_hz = I2C_MAX_STANDARD_MODE_FREQ;
++		if (has_acpi_companion(i2c->dev))
++			dev_info(i2c->dev, "bus speed %u Hz\n", i2c->speed_hz);
++	}
+ 
+ 	ret = device_property_read_u32(i2c->dev, "clock-div",
+ 				       &i2c->clk_src_div);

@@ -76,6 +76,30 @@ PL1/PL2 and restores them; the Power Deck's helper uses the same mechanism and n
 `\_SB.GIO0` first region `0x1002D000`: direction `+0x000`, output `+0x100`, input `+0x200`
 (32 pins per word, words 0x10 apart), mode `+0x300` (4 bits per pin).
 
+## I2C buses
+
+The I2C controllers (`NVDA0200`, driver `i2c-mt65xx`) get no "clock-frequency" property under ACPI,
+so the driver ran them all at 100 kHz. The devices' `I2cSerialBus` resources declare 400 kHz (1 MHz
+on the touchscreen bus). The touchpad (`WACF2205`, address 0x2c, 45-byte reports about every 7 ms)
+shares I2C3 with the sensor hub (`IDEA5003`, address 0x5c, 258-byte reports). At 100 kHz one sensor
+hub read holds the bus for 25 ms; a touchpad report is then late by up to 30 ms and the next pointer
+step is four times as large. Patch 1194 takes the speed from the ACPI resources.
+
+## Display
+
+Samsung `ATNA60HR06-0` (EDID product 0x4227), maximum pixel clock 710 MHz. Brightness is eDP 1.5
+target luminance (DPCD 0x734). Backlight capability bytes: DPCD 0x701 = 0x9b, 0x702 = 0x86,
+0x720 = 0x80; there is no AUX backlight-enable capability, so the panel cannot be switched off
+through the brightness path. See `config/display/`.
+
+## NPU
+
+`NVDA200A` (DLA, `_HRV` 0x34) and `NVDA8600` (secure processor, `_HRV` 1). The DLA's power interface
+is the second memory resource of `NVDA200A` (0x31380000 here), separate from the camera's at
+0x31160000. The secure-processor mailbox at 0x18010000 is the one the camera loader uses, with the
+same load command (0x18); the two image types differ (0xc0300 camera co-processor, 0xc0302 NPU).
+`NVDA8301`-`NVDA8303` are the audio DSPs on this laptop. See `npu/`.
+
 ## Things that are stubs or dead ends on this model
 
 - ACPI wake alarm (above).

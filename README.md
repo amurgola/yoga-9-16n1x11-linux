@@ -8,7 +8,7 @@ directory covers one piece that was made to work, with the code that does it and
 its limits. Most of it builds on other people's work; see [Credits](#credits).
 
 **Tested configuration:** 64 GB model, Arch Linux ARM with the Omarchy kernel
-(`linux-omarchy-aarch64` 7.3, locally rebuilt with the patches in `kernel/`), NVIDIA open driver
+(`linux-omarchy-aarch64` 7.3.6, locally rebuilt with the patches in `kernel/`), NVIDIA open driver
 620.70.06, KDE Plasma 6.8 on Wayland. Nothing here has been tried on another unit, another firmware
 version or another distribution.
 
@@ -39,6 +39,10 @@ accept that whatever happens to your device and data is your responsibility.
 | F4 microphone-mute key and its light | works | `hw/leds/` |
 | Face login | Howdy on the IR camera: sudo, lock screen, login screen | `face-login/` |
 | Touchpad haptic strength | set at boot and after resume | `config/touchpad/` |
+| Pointer smoothness | touchpad hitches fixed (I2C bus speed) | `kernel/` patch 1194 |
+| Display brightness | full 500 nits; lowest step turns the screen black | `kernel/`, `config/display/` |
+| Display colour | accurate with Lenovo's factory profile from your own Windows installation | `config/display/` |
+| NPU (DLA) | runs next to the cameras; correct results through NVIDIA's cuDLA path | `npu/` |
 | Kernel module rebuilds | one DKMS package for the four modules | `hw/dkms/` |
 
 ## Current limitations
@@ -77,8 +81,16 @@ accept that whatever happens to your device and data is your responsibility.
   NVIDIA packages.
 - Nothing here is upstream yet. The patches in `kernel/` are candidates.
 
+**NPU**
+- Tested for one day on one unit. Sleep power with the NPU set up has not been measured.
+- The upstream project's generic ONNX provider gives wrong results here; only the cuDLA path is correct.
+- The firmware has to come from your own Windows installation.
+
+**Display**
+- 120 Hz is the maximum; HDR is not offered by the desktop.
+- Pointer motion is much better but not perfectly even; remaining causes are not yet found.
+
 **Not working or not started**
-- NPU / DLA (see johannhartmann's project under Credits).
 - NVIDIA Broadcast-style camera effects (not available for this chip on Linux).
 - On the 32 GB model part of the memory is reserved for the GPU by firmware; that was not solved here.
 
@@ -86,7 +98,9 @@ accept that whatever happens to your device and data is your responsibility.
 
 | Directory | Content |
 |---|---|
-| `kernel/` | two kernel patches and one NVIDIA driver patch, with boot requirements |
+| `kernel/` | three kernel patches and two NVIDIA driver patches, with boot requirements |
+| `npu/` | boot-time hand-over between the camera loader and the NPU driver, and what the Yoga needs for it |
+| `config/display/` | lowest-brightness black overlay, brightness, colour and refresh-rate notes |
 | `hw/camera/` | camera driver, co-processor boot module, libcamera patch, tools |
 | `hw/leds/` | F4 key and light driver, plus a user service that follows the microphone's mute state |
 | `hw/waketimer/` | timer wake from sleep, sleep hook and log |
@@ -101,13 +115,14 @@ accept that whatever happens to your device and data is your responsibility.
 
 ## Suggested order
 
-1. Kernel with the patches in `kernel/`, the two command-line options, NVIDIA 620.70.06 with its patch.
+1. Kernel with the patches in `kernel/`, the command-line options listed there, NVIDIA 620.70.06 with its patches.
 2. `audio/`.
 3. `hw/camera/`: copy the two firmware files, build the patched libcamera, run `packaging/install.sh`.
 4. `hw/leds/install.sh root` as root, then `hw/leds/install.sh` as your user.
 5. `hw/waketimer/install.sh`.
 6. `power/install.sh root` as root, then `power/install.sh` as your user.
 7. `face-login/` if wanted.
+8. `config/display/` and `npu/` if wanted.
 
 Steps 3 to 5 use DKMS, so the modules are rebuilt when kernel headers are installed.
 
@@ -116,7 +131,8 @@ Steps 3 to 5 use DKMS, so the modules are rebuilt when kernel headers are instal
 Nothing that belongs to a vendor is included:
 
 - no firmware: not the camera co-processor image, not the IR sensor patch, not the Cirrus amplifier
-  firmware or tuning files;
+  firmware or tuning files, not the NPU's secure-processor images;
+- no colour profiles: Lenovo's factory display profiles are only named;
 - no calibration data: the webcam colour matrices come from NVIDIA's Windows tuning database and are
   only described, with a tool that reads them from your own installation;
 - no firmware tables (DSDT and others), no Windows driver binaries, no disassembly.
@@ -148,7 +164,13 @@ This would not exist without the following people and projects. Thank you.
 - **johannhartmann** for
   [asus-proart-p16-rtx-spark-linux](https://github.com/johannhartmann/asus-proart-p16-rtx-spark-linux)
   (the power-limit request-slot experiments, and the kernel patch set that carries ST's VD55G0 sensor
-  driver) and [n1x-npu-linux](https://github.com/johannhartmann/n1x-npu-linux).
+  driver) and [n1x-npu-linux](https://github.com/johannhartmann/n1x-npu-linux): the NPU driver,
+  runtime and kernel patches that the NPU support here depends on entirely. None of that code is
+  copied here.
+- **aibix0001** for extending the wake timer to the ASUS ProArt P16 (the first pull request here) and
+  for the sleep-power measurements in omarchy-pkgs #1958.
+- The people behind [omarchy-pkgs #4271](https://github.com/omacom/omarchy-pkgs/issues/4271) for
+  finding why sleep ran hot on 7.3.6 (the NVMe drive was no longer shut down).
 - **jerryabramson** for [yoga-rtx](https://github.com/jerryabramson/yoga-rtx), earlier work on this
   same laptop.
 - **STMicroelectronics** for the VD55G0 Linux driver, the source of the IR sensor's register map.
